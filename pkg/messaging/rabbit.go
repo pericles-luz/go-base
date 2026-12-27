@@ -106,24 +106,37 @@ func (r *Rabbit) Publish(exchange, routingKey string, body []byte) error {
 	return nil
 }
 
+// Consume lê a fila até o Disconnect. Se a conexão cair, a leitura é retomada quando ela voltar: o canal
+// de entregas é fechado na queda, e só um novo Consume no canal reaberto recebe mensagens outra vez.
+// Só devolve erro se a primeira inscrição na fila falhar.
 func (r *Rabbit) Consume(queue string, callback func(amqp.Delivery)) error {
-	maxTry := 3
-	for !r.IsConnected() {
-		log.Println("RabbitMQ: not connected")
-		time.Sleep(reconnectDelay)
-		maxTry--
-	}
-	incoming := make(chan bool)
-	msgs, err := r.ch.Consume(queue, "", false, false, false, false, nil)
-	if err != nil {
-		return err
-	}
-	go func() {
+	subscribed := false
+	for !r.isClosing {
+		if !r.IsConnected() {
+			log.Println("RabbitMQ: not connected")
+			time.Sleep(reconnectDelay)
+			continue
+		}
+		msgs, err := r.ch.Consume(queue, "", false, false, false, false, nil)
+		if err != nil {
+			if !subscribed {
+				return err
+			}
+			log.Println("RabbitMQ: error resuming consumer of", queue, err)
+			time.Sleep(reconnectDelay)
+			continue
+		}
+		if subscribed {
+			log.Println("RabbitMQ: consumer resumed on", queue)
+		}
+		subscribed = true
 		for d := range msgs {
 			callback(d)
 		}
-	}()
-	<-incoming
+		if !r.isClosing {
+			log.Println("RabbitMQ: consumer interrupted on", queue)
+		}
+	}
 	return nil
 }
 
@@ -146,14 +159,15 @@ func (r *Rabbit) ConsumeWithContext(ctx context.Context, queue string, callback 
 	}
 }
 
+// ConsumeResilient é o Consume que também insiste quando a primeira inscrição na fila falha.
 func (r *Rabbit) ConsumeResilient(queue string, callback func(amqp.Delivery)) error {
-	for {
-		r.Consume(queue, callback)
-		if err := recover(); err != nil {
+	for !r.isClosing {
+		if err := r.Consume(queue, callback); err != nil {
 			log.Println("RabbitMQ: FAILED consuming", err)
 			time.Sleep(reconnectDelay)
 		}
 	}
+	return nil
 }
 
 func (r *Rabbit) consumeWithContext(ctx context.Context, queue string, callback func(amqp.Delivery)) error {
